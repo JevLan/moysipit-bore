@@ -13,7 +13,7 @@ from telegram.ext import (
     filters,
 )
 
-TOKEN = "9029145857:AAFUDQDWcbYQij7Ep-qVK5TyBHJIZxls4Ys"
+TOKEN = "9029145857:AAFhSMlul3PoYX5Dzi6Wgxk2BQXgXGeFXPU"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
