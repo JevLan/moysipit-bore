@@ -117,7 +117,8 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     try:
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
+            model="gemini-2.5-flash-lite",
+            
             contents=text,
         )
         reply = (response.text or "").strip()
@@ -131,7 +132,7 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         print("GEMINI HATASI:", repr(e))
         await update.message.reply_text(
-            "سېستىمىغا ئۇلىنالمىدىم، سەل تۇرۇپ قايتا سىناپ بېقىڭ.",
+            "، سەل تۇرۇپ قايتا سىناپ بېقىڭ.",
             reply_markup=get_menu_keyboard(),
         )
 
