@@ -1,3 +1,4 @@
+import asyncio
 from collections import defaultdict, deque
 import logging
 import os
@@ -6,6 +7,7 @@ from google.genai import types
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
+from telegram.error import BadRequest, NetworkError, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -199,8 +201,8 @@ async def generate_ai_reply(
           key=key,
           current_user_text=current_user_text,
       )
-      if grok_reply := groq_reply:
-        return grok_reply
+      if groq_reply:
+        return groq_reply
       logger.warning(
           "GROQ boş yanıt döndü, üçüncü sağlayıcıya geçiliyor."
       )
@@ -332,6 +334,14 @@ def get_menu_keyboard() -> InlineKeyboardMarkup:
   return InlineKeyboardMarkup(keyboard)
 
 
+async def clear_old_buttons(query) -> None:
+  """Önceki cevabı silmeden yalnızca altındaki butonları kaldırır."""
+  try:
+    await query.edit_message_reply_markup(reply_markup=None)
+  except TelegramError:
+    pass
+
+
 async def start_cmd(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
@@ -377,7 +387,8 @@ async def button_handler(
       await query.answer("ئەزا بولۇشىڭىز دەلىللەندى!")
       if query.message.chat.type == "private":
         active_ai_sessions.add(key)
-      await query.edit_message_text(
+      await clear_old_buttons(query)
+      await query.message.reply_text(
           "رەھمەت! ئەزا بولۇشىڭىز دەلىللەندى، ئەمدى سۆھبەتنى باشلىيالايسىز.",
           reply_markup=get_menu_keyboard(),
       )
@@ -400,14 +411,16 @@ async def button_handler(
 
   if query.data in ("ai_start", "ai_private"):
     active_ai_sessions.add(key)
-    await query.edit_message_text(
+    await clear_old_buttons(query)
+    await query.message.reply_text(
         " سۆھبەت باشلاندى. سوئالىڭىزنى يېزىڭ:",
         reply_markup=get_menu_keyboard(),
     )
   elif query.data == "ai_stop":
     active_ai_sessions.discard(key)
     clear_history(key)
-    await query.edit_message_text(
+    await clear_old_buttons(query)
+    await query.message.reply_text(
         "سۆھبەت ئاخىرلاشتى.",
         reply_markup=get_menu_keyboard(),
     )
@@ -484,6 +497,27 @@ async def hosgeldin(
     )
 
 
+async def setup_webhook_with_retry(
+    application, url: str, retries: int = 5, delay: float = 3.0
+) -> None:
+  """Geçici DNS/ağ hatalarında uygulamayı çökertmeden webhook kaydını tekrar dener."""
+  for attempt in range(1, retries + 1):
+    try:
+      await application.bot.set_webhook(url=url, drop_pending_updates=True)
+      logger.info("Webhook başarıyla kaydedildi: %s", url)
+      return
+    except (NetworkError, BadRequest) as exc:
+      logger.warning(
+          "Webhook deneme %s/%s başarısız: %r", attempt, retries, exc
+      )
+      if attempt < retries:
+        await asyncio.sleep(delay * attempt)
+
+  logger.error(
+      "Tüm webhook denemeleri başarısız oldu; servis ayakta tutuluyor."
+  )
+
+
 def main() -> None:
   if not BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN veya BOT_TOKEN ayarlanmamış!")
@@ -493,7 +527,17 @@ def main() -> None:
         " emin ol."
     )
 
-  app = ApplicationBuilder().token(BOT_TOKEN).build()
+  webhook_url = f"{RENDER_URL}/{WEBHOOK_PATH}"
+
+  async def on_post_init(application) -> None:
+    await setup_webhook_with_retry(application, webhook_url)
+
+  app = (
+      ApplicationBuilder()
+      .token(BOT_TOKEN)
+      .post_init(on_post_init)
+      .build()
+  )
 
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CallbackQueryHandler(button_handler))
@@ -502,15 +546,12 @@ def main() -> None:
   )
   app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, cevap))
 
-  webhook_url = f"{RENDER_URL}/{WEBHOOK_PATH}"
   logger.info("Webhook başlatılıyor: %s", webhook_url)
 
   app.run_webhook(
       listen="0.0.0.0",
       port=PORT,
       url_path=WEBHOOK_PATH,
-      webhook_url=webhook_url,
-      drop_pending_updates=True,
   )
 
 
