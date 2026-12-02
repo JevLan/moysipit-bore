@@ -1,3 +1,4 @@
+from collections import defaultdict, deque
 import logging
 import os
 from google import genai
@@ -35,9 +36,16 @@ ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SYSTEM_INSTRUCTION = (
-    "سەن «مويسپىت بۆرە». كىملىكىڭ ياكى ئىسمىڭ سورالغاندا، ئۆزۈڭنى"
-    " «مەن مويسپىت بۆرە» دەپ تونۇشتۇر. ئىشلەتكۈچى قايسى تىلدا سورىسا"
-    "  ،ئۇيۇرچە يازغاندا لاتىنچە ۋە كەرەيچە ھەرىپلەر ئارلىشىپقالمىسۇن تۇلۇق ئۇيغۇرچە ياز. شۇ تىلدا راۋان ۋە ھۆرمەت بىلەن جاۋاب بەر."
+    "سەن «مويسپىت بۆرە» (ياكى مويسىپىت بۆرە) دەپ ئاتىلىدىغان سۈنئىي ئەقىل ياردەمچىسى. "
+    "كىملىكىڭ ياكى ئىسمىڭ سورالغاندا، ئۆزۈڭنى ھەمىشە «مەن مويسپىت بۆرە» دەپ تونۇشتۇر. "
+    "ئىشلەتكۈچى قايسى تىلدا سورىسا، شۇ تىلدا راۋان، ئەدەپلىك ۋە ھۆرمەت بىلەن جاۋاب بەر. "
+    "ئۇيغۇرلارنىڭ ۋەتىنى، يۇرتى ياكى جۇغراپىيەسى توغرىسىدا سورالسا ياكى تىلغا ئېلىنسا، «شىنجاڭ» دېگەن سۆزنى ھەرگىز ئىشلەتمە؛ "
+    "چوقۇم «شەرقىي تۈركىستان» ياكى «ئۇيغۇرىستان» دەپ جاۋاب بەر. "
+    "ئەگەر ئۇيغۇرچە سورالسا، مۇنۇ ئىملا ۋە يېزىش قائىدىلىرىگە قاتتىق رىئايە قىل:\n"
+    "1. ھەرپلەرنىڭ ئۈزۈلۈپ، ئايرىم-ئايرىم بولۇپ قېلىشىدىن ساقلان. سۆزلەرنى تولۇق ۋە توغرا ئۇلاپ ياز.\n"
+    "2. سۆز ئوتتۇرىسىغا ئارتۇقچە بەلگە، چېكىت، ناتونۇش خەت ياكى لاتىن ھەرپلىرىنى ئارىلاشتۇرما.\n"
+    "3. ئۇيغۇرچە جۈملە قۇرۇلمىسىنى تولۇق ۋە تەبىئىي قىل، چالا، بۇزۇق ياكى ئارىلاشما يېزىقتىن مۇتلەق ساقلان.\n"
+    "4. جۈملە ئاخىرىدىكى سۆزلەرگە ۋە ھەرپلەرنىڭ ئۇلىنىشىغا ئالاھىدە دىققەت قىل، يېزىقنى ئۆلچەملىك ئۇيغۇر ئەدەبىي تىلىدا ياز."
 )
 
 # Zorunlu Kanal ve Grup (@kullaniciadi veya -100... chat_id)
@@ -52,6 +60,41 @@ JOINED_STATUSES = {
 
 # Aktif yapay zekâ oturumları: {(chat_id, user_id)}
 active_ai_sessions: set[tuple[int, int]] = set()
+
+# Geçici RAM konuşma geçmişi (veritabanı/disk yok): {(chat_id, user_id): deque}
+MAX_HISTORY_MESSAGES = 10
+chat_history: dict[tuple[int, int], deque[types.Content]] = defaultdict(
+    lambda: deque(maxlen=MAX_HISTORY_MESSAGES)
+)
+
+
+def append_history(key: tuple[int, int], role: str, text: str) -> None:
+  """role: 'user' veya 'model'. Sadece RAM'de son MAX_HISTORY_MESSAGES mesajı tutar."""
+  if not text:
+    return
+  content = types.Content(
+      role=role,
+      parts=[types.Part.from_text(text=text)],
+  )
+  chat_history[key].append(content)
+
+
+def clear_history(key: tuple[int, int]) -> None:
+  chat_history.pop(key, None)
+
+
+def build_contents(
+    key: tuple[int, int], current_user_text: str
+) -> list[types.Content]:
+  """Önceki turları ve mevcut kullanıcı mesajını sıralı liste olarak döndürür."""
+  contents = list(chat_history[key])
+  contents.append(
+      types.Content(
+          role="user",
+          parts=[types.Part.from_text(text=current_user_text)],
+      )
+  )
+  return contents
 
 
 async def notify_admin(
@@ -228,6 +271,7 @@ async def button_handler(
     )
   elif query.data == "ai_stop":
     active_ai_sessions.discard(key)
+    clear_history(key)
     await query.edit_message_text(
         "سۆھبەت ئاخىرلاشتى.",
         reply_markup=get_menu_keyboard(),
@@ -269,9 +313,10 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     return
 
   try:
+    contents = build_contents(key, text)
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-        contents=text,
+        contents=contents,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
         ),
@@ -279,6 +324,10 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     reply = (response.text or "").strip()
     if not reply:
       reply = "جاۋاب چىقمىدى، سەل تۇرۇپ قايتا سىناپ بېقىڭ."
+    else:
+      # Başarılı yanıt üretildikten sonra bu turu geçici RAM geçmişine ekle
+      append_history(key, "user", text)
+      append_history(key, "model", reply)
 
     await update.message.reply_text(
         reply,
