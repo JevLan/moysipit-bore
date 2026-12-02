@@ -476,9 +476,9 @@ async def hosgeldin(
     if member.is_bot:
       continue
     await update.message.reply_text(
-        f"  {member.first_name}!ئەسسەلامۇ ئەلەيكۇم قەلب خىتابى سىرداشلار"
-        " توپىغا خۇش كەپسىز، مەن بۇ توپنىڭ سۈننى ئەقىل ياردەمچىسى مويسىپىت"
-        " بۆرە",
+        f"  {member.first_name}!ئەسسەلامۇ ئەلەيكۇم "
+        "  خۇش كەپسىز، "
+        " ",
         reply_markup=get_menu_keyboard(),
     )
 
