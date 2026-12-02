@@ -3,6 +3,7 @@ import logging
 import os
 from google import genai
 from google.genai import types
+import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
 from telegram.ext import (
@@ -25,6 +26,25 @@ BOT_TOKEN = (
     os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or ""
 ).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+# 2. Yedek: Groq
+GROQ_API_KEY = (
+    os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_TOKEN") or ""
+).strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+GROQ_BASE_URL = (
+    os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+    .strip()
+    .rstrip("/")
+)
+
+# 3. Yedek: Sonradan eklenecek üçüncü ücretsiz sağlayıcı (OpenAI uyumlu)
+FALLBACK_API_KEY = (
+    os.getenv("FALLBACK_API_KEY") or os.getenv("THIRD_AI_API_KEY") or ""
+).strip()
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "").strip()
+FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
+
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip("/")
@@ -63,31 +83,35 @@ active_ai_sessions: set[tuple[int, int]] = set()
 
 # Geçici RAM konuşma geçmişi (veritabanı/disk yok): {(chat_id, user_id): deque}
 MAX_HISTORY_MESSAGES = 10
-chat_history: dict[tuple[int, int], deque[types.Content]] = defaultdict(
+chat_history: dict[tuple[int, int], deque[tuple[str, str]]] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_MESSAGES)
 )
 
 
 def append_history(key: tuple[int, int], role: str, text: str) -> None:
-  """role: 'user' veya 'model'. Sadece RAM'de son MAX_HISTORY_MESSAGES mesajı tutar."""
+  """role: 'user' veya 'assistant'. Sadece RAM'de son MAX_HISTORY_MESSAGES mesajı tutar."""
   if not text:
     return
-  content = types.Content(
-      role=role,
-      parts=[types.Part.from_text(text=text)],
-  )
-  chat_history[key].append(content)
+  normalized_role = "assistant" if role in ("assistant", "model") else "user"
+  chat_history[key].append((normalized_role, text))
 
 
 def clear_history(key: tuple[int, int]) -> None:
   chat_history.pop(key, None)
 
 
-def build_contents(
+def build_gemini_contents(
     key: tuple[int, int], current_user_text: str
 ) -> list[types.Content]:
-  """Önceki turları ve mevcut kullanıcı mesajını sıralı liste olarak döndürür."""
-  contents = list(chat_history[key])
+  contents: list[types.Content] = []
+  for role, msg_text in chat_history[key]:
+    gemini_role = "model" if role == "assistant" else "user"
+    contents.append(
+        types.Content(
+            role=gemini_role,
+            parts=[types.Part.from_text(text=msg_text)],
+        )
+    )
   contents.append(
       types.Content(
           role="user",
@@ -95,6 +119,117 @@ def build_contents(
       )
   )
   return contents
+
+
+def build_chat_messages(
+    key: tuple[int, int], current_user_text: str
+) -> list[dict[str, str]]:
+  messages: list[dict[str, str]] = [
+      {"role": "system", "content": SYSTEM_INSTRUCTION}
+  ]
+  for role, msg_text in chat_history[key]:
+    messages.append({"role": role, "content": msg_text})
+  messages.append({"role": "user", "content": current_user_text})
+  return messages
+
+
+async def call_openai_compatible(
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    key: tuple[int, int],
+    current_user_text: str,
+) -> str:
+  endpoint = f"{base_url}/chat/completions"
+  payload = {
+      "model": model,
+      "messages": build_chat_messages(key, current_user_text),
+      "temperature": 0.7,
+  }
+  headers = {
+      "Authorization": f"Bearer {api_key}",
+      "Content-Type": "application/json",
+  }
+
+  async with httpx.AsyncClient(timeout=30.0) as http_client:
+    resp = await http_client.post(endpoint, headers=headers, json=payload)
+    resp.raise_for_status()
+    data = resp.json()
+
+  choices = data.get("choices") or []
+  if not choices:
+    return ""
+  message = choices[0].get("message") or {}
+  return (message.get("content") or "").strip()
+
+
+async def generate_ai_reply(
+    key: tuple[int, int], current_user_text: str
+) -> str:
+  """1. Gemini -> 2. Groq -> 3. Üçüncü yedek sağlayıcı sırasıyla yanıt üretir."""
+  errors: list[tuple[str, Exception]] = []
+
+  # 1. Sağlayıcı: Gemini
+  if client:
+    try:
+      response = client.models.generate_content(
+          model="gemini-3.5-flash-lite",
+          contents=build_gemini_contents(key, current_user_text),
+          config=types.GenerateContentConfig(
+              system_instruction=SYSTEM_INSTRUCTION,
+          ),
+      )
+      reply = (response.text or "").strip()
+      if reply:
+        return reply
+      logger.warning("GEMINI boş yanıt döndü, sonraki sağlayıcıya geçiliyor.")
+    except Exception as exc:
+      errors.append(("GEMINI", exc))
+      logger.warning("GEMINI HATASI (Groq'a geçiliyor): %r", exc)
+
+  # 2. Sağlayıcı: Groq
+  if GROQ_API_KEY and GROQ_MODEL:
+    try:
+      groq_reply = await call_openai_compatible(
+          base_url=GROQ_BASE_URL,
+          api_key=GROQ_API_KEY,
+          model=GROQ_MODEL,
+          key=key,
+          current_user_text=current_user_text,
+      )
+      if grok_reply := groq_reply:
+        return grok_reply
+      logger.warning(
+          "GROQ boş yanıt döndü, üçüncü sağlayıcıya geçiliyor."
+      )
+    except Exception as exc:
+      errors.append(("GROQ", exc))
+      logger.warning(
+          "GROQ HATASI (3. sağlayıcıya geçiliyor): %r", exc
+      )
+
+  # 3. Sağlayıcı: Sonradan eklenecek üçüncü ücretsiz AI
+  if FALLBACK_API_KEY and FALLBACK_BASE_URL and FALLBACK_MODEL:
+    try:
+      third_reply = await call_openai_compatible(
+          base_url=FALLBACK_BASE_URL,
+          api_key=FALLBACK_API_KEY,
+          model=FALLBACK_MODEL,
+          key=key,
+          current_user_text=current_user_text,
+      )
+      if third_reply:
+        return third_reply
+      logger.warning("3. SAĞLAYICI boş yanıt döndü.")
+    except Exception as exc:
+      errors.append(("THIRD_PROVIDER", exc))
+      logger.error("3. SAĞLAYICI HATASI: %r", exc)
+
+  if errors:
+    raise errors[-1][1]
+
+  return ""
 
 
 async def notify_admin(
@@ -108,6 +243,7 @@ async def notify_admin(
   chat = update.effective_chat
   msg = update.effective_message
 
+  # Kendi mesajlarını tekrar sana göndermesin
   if user and user.id == ADMIN_ID:
     return
 
@@ -303,7 +439,7 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     return
 
-  if not client:
+  if not client and not GROQ_API_KEY and not FALLBACK_API_KEY:
     await update.message.reply_text(
         "GEMINI_API_KEY تېپىلمىدى. ئاچقۇچنى تەڭشەپ قايتا سىناڭ.",
         reply_markup=get_menu_keyboard(),
@@ -311,28 +447,19 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     return
 
   try:
-    contents = build_contents(key, text)
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-        ),
-    )
-    reply = (response.text or "").strip()
+    reply = await generate_ai_reply(key, text)
     if not reply:
       reply = "جاۋاب چىقمىدى، سەل تۇرۇپ قايتا سىناپ بېقىڭ."
     else:
-      # Başarılı yanıt üretildikten sonra bu turu geçici RAM geçmişine ekle
       append_history(key, "user", text)
-      append_history(key, "model", reply)
+      append_history(key, "assistant", reply)
 
     await update.message.reply_text(
         reply,
         reply_markup=get_menu_keyboard(),
     )
   except Exception as exc:
-    logger.error("GEMINI HATASI: %r", exc)
+    logger.error("AI YANIT HATASI: %r", exc)
     await update.message.reply_text(
         "سەل تۇرۇپ قايتا سىناپ بېقىڭ.",
         reply_markup=get_menu_keyboard(),
