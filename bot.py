@@ -7,7 +7,7 @@ from google.genai import types
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
-from telegram.error import BadRequest, NetworkError, TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -500,12 +500,22 @@ async def hosgeldin(
 async def setup_webhook_with_retry(
     application, url: str, retries: int = 5, delay: float = 3.0
 ) -> None:
-  """Geçici DNS/ağ hatalarında uygulamayı çökertmeden webhook kaydını tekrar dener."""
+  """Geçici DNS/ağ ve flood hatalarında uygulamayı çökertmeden webhook kaydını tekrar dener."""
   for attempt in range(1, retries + 1):
     try:
       await application.bot.set_webhook(url=url, drop_pending_updates=True)
       logger.info("Webhook başarıyla kaydedildi: %s", url)
       return
+    except RetryAfter as exc:
+      wait_time = float(getattr(exc, "retry_after", delay * attempt)) + 1.0
+      logger.warning(
+          "Webhook flood sınırı (%s/%s): %s sn bekleniyor...",
+          attempt,
+          retries,
+          wait_time,
+      )
+      if attempt < retries:
+        await asyncio.sleep(wait_time)
     except (NetworkError, BadRequest) as exc:
       logger.warning(
           "Webhook deneme %s/%s başarısız: %r", attempt, retries, exc
