@@ -108,7 +108,6 @@ async def notify_admin(
   chat = update.effective_chat
   msg = update.effective_message
 
-  # Kendi mesajlarını tekrar sana göndermesin
   if user and user.id == ADMIN_ID:
     return
 
@@ -123,19 +122,18 @@ async def notify_admin(
   content = msg.text or msg.caption or "[Metinsiz mesaj / medya]"
 
   report = (
-      f"📩 **Yeni Bot Etkileşimi ({event_type})**\n"
-      f"• **Ad Soyad:** {user_name}\n"
-      f"• **Kullanıcı Adı:** {username}\n"
-      f"• **User ID:** `{user_id}`\n"
-      f"• **Sohbet:** {chat_title}\n"
-      f"• **İçerik:** {content}"
+      f"📩 Yeni Bot Etkileşimi ({event_type})\n"
+      f"• Ad Soyad: {user_name}\n"
+      f"• Kullanıcı Adı: {username}\n"
+      f"• User ID: {user_id}\n"
+      f"• Sohbet: {chat_title}\n"
+      f"• İçerik: {content}"
   )
 
   try:
     await context.bot.send_message(
         chat_id=ADMIN_ID,
         text=report,
-        parse_mode="Markdown",
     )
   except Exception as exc:
     logger.warning("Mesaj admine iletilemedi: %s", exc)
