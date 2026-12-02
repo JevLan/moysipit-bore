@@ -1,47 +1,44 @@
+import logging
 import os
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from google import genai
+from google.genai import types
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
 from telegram.ext import (
     ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
-from google import genai
-from google.genai import types
 
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
-class HealthHandler(BaseHTTPRequestHandler):
-
-  def do_GET(self):
-    self.send_response(200)
-    self.end_headers()
-    self.wfile.write(b"OK")
-
-  def log_message(self, format, *args):
-    pass
-
-
-def start_health_server():
-  port = int(os.environ.get("PORT", 10000))
-  server = HTTPServer(("0.0.0.0", port), HealthHandler)
-  threading.Thread(target=server.serve_forever, daemon=True).start()
-
-
-# 1. API Anahtarı ve Gemini İstemcisi
+# 1. Ortam Değişkenleri ve İstemciler
+BOT_TOKEN = (
+    os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or ""
+).strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
+WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip("/")
+
+# Başkalarının bota yazdığı mesajların iletileceği senin sayısal Telegram ID'n
+ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
+
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SYSTEM_INSTRUCTION = (
-   "سەن «مويسپىت بۆرە». كىملىكىڭ ياكى ئىسمىڭ سورالغاندا، ئۆزۈڭنى"
+    "سەن «مويسپىت بۆرە». كىملىكىڭ ياكى ئىسمىڭ سورالغاندا، ئۆزۈڭنى"
     " «مەن مويسپىت بۆرە» دەپ تونۇشتۇر. ئىشلەتكۈچى قايسى تىلدا سورىسا"
-    " شۇ تىلدا راۋان ۋە ھۆرمەت بىلەن جاۋاب بەر."
+    "  ،ئۇيۇرچە يازغاندا لاتىنچە ۋە كەرەيچە ھەرىپلەر ئارلىشىپقالمىسۇن تۇلۇق ئۇيغۇرچە ياز. شۇ تىلدا راۋان ۋە ھۆرمەت بىلەن جاۋاب بەر."
 )
-
 
 # Zorunlu Kanal ve Grup (@kullaniciadi veya -100... chat_id)
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@senin_kanalin").strip()
@@ -57,7 +54,53 @@ JOINED_STATUSES = {
 active_ai_sessions: set[tuple[int, int]] = set()
 
 
-async def is_user_member(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bool:
+async def notify_admin(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, event_type: str = "Mesaj"
+) -> None:
+  """Başkalarının bota gönderdiği mesajları ve etkileşimleri ADMIN_ID'ye iletir."""
+  if not ADMIN_ID or not update.effective_message:
+    return
+
+  user = update.effective_user
+  chat = update.effective_chat
+  msg = update.effective_message
+
+  # Kendi mesajlarını tekrar sana göndermesin
+  if user and user.id == ADMIN_ID:
+    return
+
+  user_name = user.full_name if user else "Bilinmeyen Kullanıcı"
+  username = f"@{user.username}" if (user and user.username) else "Yok"
+  user_id = user.id if user else "Bilinmiyor"
+  chat_title = (
+      chat.title
+      if (chat and chat.title)
+      else f"Özel Sohbet ({chat.type if chat else 'bilinmiyor'})"
+  )
+  content = msg.text or msg.caption or "[Metinsiz mesaj / medya]"
+
+  report = (
+      f"📩 **Yeni Bot Etkileşimi ({event_type})**\n"
+      f"• **Ad Soyad:** {user_name}\n"
+      f"• **Kullanıcı Adı:** {username}\n"
+      f"• **User ID:** `{user_id}`\n"
+      f"• **Sohbet:** {chat_title}\n"
+      f"• **İçerik:** {content}"
+  )
+
+  try:
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=report,
+        parse_mode="Markdown",
+    )
+  except Exception as exc:
+    logger.warning("Mesaj admine iletilemedi: %s", exc)
+
+
+async def is_user_member(
+    context: ContextTypes.DEFAULT_TYPE, user_id: int
+) -> bool:
   for chat_ref in (REQUIRED_CHANNEL, REQUIRED_GROUP):
     if not chat_ref:
       continue
@@ -74,22 +117,20 @@ async def is_user_member(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> bo
 
 def build_join_keyboard() -> InlineKeyboardMarkup:
   rows = []
-  if REQUIRED_CHANNEL:
-    if REQUIRED_CHANNEL.startswith("@"):
-      rows.append([
-          InlineKeyboardButton(
-              "📢 قانالغا ئەزا بولۇش",
-              url=f"https://t.me/{REQUIRED_CHANNEL.lstrip('@')}",
-          )
-      ])
-  if REQUIRED_GROUP:
-    if REQUIRED_GROUP.startswith("@"):
-      rows.append([
-          InlineKeyboardButton(
-              "👥 گۇرۇپقا ئەزا بولۇش",
-              url=f"https://t.me/{REQUIRED_GROUP.lstrip('@')}",
-          )
-      ])
+  if REQUIRED_CHANNEL and REQUIRED_CHANNEL.startswith("@"):
+    rows.append([
+        InlineKeyboardButton(
+            "📢 قانالغا ئەزا بولۇش",
+            url=f"https://t.me/{REQUIRED_CHANNEL.lstrip('@')}",
+        )
+    ])
+  if REQUIRED_GROUP and REQUIRED_GROUP.startswith("@"):
+    rows.append([
+        InlineKeyboardButton(
+            "👥 گۇرۇپقا ئەزا بولۇش",
+            url=f"https://t.me/{REQUIRED_GROUP.lstrip('@')}",
+        )
+    ])
   rows.append([
       InlineKeyboardButton(
           "✅ ئەزا بولدۇم، قايتا تەكشۈرۈش", callback_data="check_membership"
@@ -119,6 +160,8 @@ async def start_cmd(
   if not update.message:
     return
 
+  await notify_admin(update, context, event_type="/start")
+
   chat_id = update.effective_chat.id
   user_id = update.effective_user.id
 
@@ -130,7 +173,6 @@ async def start_cmd(
     )
     return
 
-  # Özel sohbette doğrudan oturum açalım, grupta butona basıldığında açalım
   if update.effective_chat.type == "private":
     active_ai_sessions.add((chat_id, user_id))
 
@@ -200,13 +242,16 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
   user = update.effective_user
   key = (chat.id, user.id)
 
-  # Özel sohbette otomatik aktif sayalım; grupta oturum açılmışsa yanıt verelim
+  # Özel sohbette otomatik aktif; grupta oturum açılmışsa yanıt ver
   if chat.type != "private" and key not in active_ai_sessions:
     return
 
   text = update.message.text.strip()
   if not text:
     return
+
+  # Gelen kullanıcı mesajını sana ilet
+  await notify_admin(update, context, event_type="Sohbet")
 
   if not await is_user_member(context, user.id):
     await update.message.reply_text(
@@ -227,7 +272,7 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=text,
-         config=types.GenerateContentConfig(
+        config=types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
         ),
     )
@@ -239,10 +284,10 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reply,
         reply_markup=get_menu_keyboard(),
     )
-  except Exception as e:
-    print("GEMINI HATASI:", repr(e))
+  except Exception as exc:
+    logger.error("GEMINI HATASI: %r", exc)
     await update.message.reply_text(
-        "، سەل تۇرۇپ قايتا سىناپ بېقىڭ.",
+        "سەل تۇرۇپ قايتا سىناپ بېقىڭ.",
         reply_markup=get_menu_keyboard(),
     )
 
@@ -257,17 +302,23 @@ async def hosgeldin(
     if member.is_bot:
       continue
     await update.message.reply_text(
-        f" ئەسسەلامۇ ئەلەيكۇم قەلب خىتابى سىرداشلار توپىغا خۇش كەپسىز، مەن بۇ توپنىڭ سۈننى ئەقىل ياردەمچىسى مويسىپىت بۆرە، {member.first_name}!",
+        f"  {member.first_name}!ئەسسەلامۇ ئەلەيكۇم قەلب خىتابى سىرداشلار"
+        " توپىغا خۇش كەپسىز، مەن بۇ توپنىڭ سۈننى ئەقىل ياردەمچىسى مويسىپىت"
+        " بۆرە",
         reply_markup=get_menu_keyboard(),
     )
 
 
 def main() -> None:
-  bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-  if not bot_token:
-    raise ValueError("TELEGRAM_BOT_TOKEN ayarlanmamış!")
+  if not BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN veya BOT_TOKEN ayarlanmamış!")
+  if not RENDER_URL:
+    raise RuntimeError(
+        "RENDER_EXTERNAL_URL ayarlanmamış! Render Web Service kullandığından"
+        " emin ol."
+    )
 
-  app = ApplicationBuilder().token(bot_token).build()
+  app = ApplicationBuilder().token(BOT_TOKEN).build()
 
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CallbackQueryHandler(button_handler))
@@ -275,9 +326,17 @@ def main() -> None:
       MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, hosgeldin)
   )
   app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, cevap))
-  start_health_server()
-  print("Bot çalışıyor...")
-  app.run_polling()
+
+  webhook_url = f"{RENDER_URL}/{WEBHOOK_PATH}"
+  logger.info("Webhook başlatılıyor: %s", webhook_url)
+
+  app.run_webhook(
+      listen="0.0.0.0",
+      port=PORT,
+      url_path=WEBHOOK_PATH,
+      webhook_url=webhook_url,
+      drop_pending_updates=True,
+  )
 
 
 if __name__ == "__main__":
