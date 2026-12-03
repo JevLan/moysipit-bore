@@ -7,7 +7,7 @@ from google.genai import types
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatMemberStatus
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -67,11 +67,12 @@ SYSTEM_INSTRUCTION = (
     "1. ھەرپلەرنىڭ ئۈزۈلۈپ، ئايرىم-ئايرىم بولۇپ قېلىشىدىن ساقلان. سۆزلەرنى تولۇق ۋە توغرا ئۇلاپ ياز.\n"
     "2. سۆز ئوتتۇرىسىغا ئارتۇقچە بەلگە، چېكىت، ناتونۇش خەت ياكى لاتىن ھەرپلىرىنى ئارىلاشتۇرما.\n"
     "3. ئۇيغۇرچە جۈملە قۇرۇلمىسىنى تولۇق ۋە تەبىئىي قىل، چالا، بۇزۇق ياكى ئارىلاشما يېزىقتىن مۇتلەق ساقلان.\n"
+    "4. جۈملە ئاخىرىدىكى سۆزلەرگە ۋە ھەرپلەرنىڭ ئۇلىنىشىغا ئالاھىدە دىققەت قىل، يېزىقنى ئۆلچەملىك ئۇيغۇر ئەدەبىي تىلىدا ياز."
     "4. جۈملە ئاخىرىدىكى سۆزلەرگە ۋە ھەرپلەرنىڭ ئۇلىنىشىغا ئالاھىدە دىققەت قىل، يېزىقنى ئۆلچەملىك ئۇيغۇر ئەدەبىي تىلىدا ياز.\n"
     "5. ئەگەر سەندىن دىينى نىر مەسىلە ياكى ئايەت ھەدىس ھەققىدە سۇئال سورىسا قەتئىي ئۆزپىكىرىڭنى بايان قىلما، يەنى كىتاپتا ھەدىستە نىمە بولسا شۇنى بايان قىلىپ بەر، ئايەت ھەدىسلەرنى ئەرەپچىسى بىلەن قوشۇپ يوللاپ بەر "
 )
 
-# Zorunlu Kanal (@kullaniciadi veya -100... chat_id) ve Devre Dışı Grup Kontrolü
+# Zorunlu Kanal ve İsteğe Bağlı Grup (@kullaniciadi veya -100... chat_id)
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@senin_kanalin").strip()
 REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "@senin_grubun").strip()
 REQUIRE_GROUP_MEMBERSHIP = False
@@ -340,7 +341,7 @@ def get_menu_keyboard() -> InlineKeyboardMarkup:
 
 
 async def clear_old_buttons(query) -> None:
-  """Önceki cevabı silmeden yalnızca altındaki butonları kaldırır."""
+  """Önceki mesajı değiştirmeden yalnızca altındaki butonları kaldırır."""
   try:
     await query.edit_message_reply_markup(reply_markup=None)
   except TelegramError:
@@ -416,14 +417,13 @@ async def button_handler(
     active_ai_sessions.add(key)
     await clear_old_buttons(query)
     await query.message.reply_text(
-        " سۆھبەت باشلاندى. سوئالىڭىزنى يېزىڭ:",
+        "سۆھبەت باشلاندى. سوئالىڭىزنى يېزىڭ:",
         reply_markup=get_menu_keyboard(),
     )
   elif query.data == "ai_stop":
     active_ai_sessions.discard(key)
     clear_history(key)
     await clear_old_buttons(query)
-    # Önceki mesajın metnine dokunmadan altta yeni mesaj olarak gönderir
     await query.message.reply_text(
         "سۆھبەت ئاخىرلاشتى.",
         reply_markup=get_menu_keyboard(),
@@ -500,35 +500,17 @@ async def hosgeldin(
     )
 
 
-async def setup_webhook_with_retry(
-    application, url: str, retries: int = 5, delay: float = 3.0
+async def error_handler(
+    update: object, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-  """Geçici DNS/ağ ve flood hatalarında uygulamayı çökertmeden webhook kaydını tekrar dener."""
-  for attempt in range(1, retries + 1):
-    try:
-      await application.bot.set_webhook(url=url, drop_pending_updates=True)
-      logger.info("Webhook başarıyla kaydedildi: %s", url)
-      return
-    except RetryAfter as exc:
-      wait_time = float(getattr(exc, "retry_after", delay * attempt)) + 1.0
-      logger.warning(
-          "Webhook flood sınırı (%s/%s): %s sn bekleniyor...",
-          attempt,
-          retries,
-          wait_time,
-      )
-      if attempt < retries:
-        await asyncio.sleep(wait_time)
-    except (NetworkError, BadRequest) as exc:
-      logger.warning(
-          "Webhook deneme %s/%s başarısız: %r", attempt, retries, exc
-      )
-      if attempt < retries:
-        await asyncio.sleep(delay * attempt)
-
-  logger.error(
-      "Tüm webhook denemeleri başarısız oldu; servis ayakta tutuluyor."
-  )
+  """Çalışma anında oluşan Telegram hatalarında sürecin çökmesini engeller."""
+  err = context.error
+  if isinstance(err, RetryAfter):
+    wait_sec = float(getattr(err, "retry_after", 1)) + 0.5
+    logger.warning("Flood sınırı (%s sn bekleniyor)...", wait_sec)
+    await asyncio.sleep(wait_sec)
+    return
+  logger.error("Beklenmeyen Telegram hatası: %r", err)
 
 
 def main() -> None:
@@ -540,17 +522,7 @@ def main() -> None:
         " emin ol."
     )
 
-  webhook_url = f"{RENDER_URL}/{WEBHOOK_PATH}"
-
-  async def on_post_init(application) -> None:
-    await setup_webhook_with_retry(application, webhook_url)
-
-  app = (
-      ApplicationBuilder()
-      .token(BOT_TOKEN)
-      .post_init(on_post_init)
-      .build()
-  )
+  app = ApplicationBuilder().token(BOT_TOKEN).build()
 
   app.add_handler(CommandHandler("start", start_cmd))
   app.add_handler(CallbackQueryHandler(button_handler))
@@ -558,13 +530,17 @@ def main() -> None:
       MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, hosgeldin)
   )
   app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, cevap))
+  app.add_error_handler(error_handler)
 
+  webhook_url = f"{RENDER_URL}/{WEBHOOK_PATH}"
   logger.info("Webhook başlatılıyor: %s", webhook_url)
 
   app.run_webhook(
       listen="0.0.0.0",
       port=PORT,
       url_path=WEBHOOK_PATH,
+      webhook_url=webhook_url,
+      drop_pending_updates=True,
   )
 
 
