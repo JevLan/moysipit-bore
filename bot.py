@@ -71,9 +71,10 @@ SYSTEM_INSTRUCTION = (
     "5. ئەگەر سەندىن دىينى نىر مەسىلە ياكى ئايەت ھەدىس ھەققىدە سۇئال سورىسا قەتئىي ئۆزپىكىرىڭنى بايان قىلما، يەنى كىتاپتا ھەدىستە نىمە بولسا شۇنى بايان قىلىپ بەر، ئايەت ھەدىسلەرنى ئەرەپچىسى بىلەن قوشۇپ يوللاپ بەر "
 )
 
-# Zorunlu Kanal ve Grup (@kullaniciadi veya -100... chat_id)
+# Zorunlu Kanal (@kullaniciadi veya -100... chat_id) ve Devre Dışı Grup Kontrolü
 REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "@senin_kanalin").strip()
 REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "@senin_grubun").strip()
+REQUIRE_GROUP_MEMBERSHIP = False
 
 JOINED_STATUSES = {
     ChatMemberStatus.MEMBER,
@@ -281,7 +282,11 @@ async def notify_admin(
 async def is_user_member(
     context: ContextTypes.DEFAULT_TYPE, user_id: int
 ) -> bool:
-  for chat_ref in (REQUIRED_CHANNEL, REQUIRED_GROUP):
+  required_chats = [REQUIRED_CHANNEL]
+  if REQUIRE_GROUP_MEMBERSHIP and REQUIRED_GROUP:
+    required_chats.append(REQUIRED_GROUP)
+
+  for chat_ref in required_chats:
     if not chat_ref:
       continue
     try:
@@ -304,7 +309,7 @@ def build_join_keyboard() -> InlineKeyboardMarkup:
             url=f"https://t.me/{REQUIRED_CHANNEL.lstrip('@')}",
         )
     ])
-  if REQUIRED_GROUP and REQUIRED_GROUP.startswith("@"):
+  if REQUIRE_GROUP_MEMBERSHIP and REQUIRED_GROUP and REQUIRED_GROUP.startswith("@"):
     rows.append([
         InlineKeyboardButton(
             "👥 گۇرۇپقا ئەزا بولۇش",
@@ -355,8 +360,7 @@ async def start_cmd(
 
   if not await is_user_member(context, user_id):
     await update.message.reply_text(
-        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىز ۋە"
-        " گۇرۇپپىمىزغا ئەزا بولۇڭ:",
+        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىزغا ئەزا بولۇڭ:",
         reply_markup=build_join_keyboard(),
     )
     return
@@ -394,7 +398,7 @@ async def button_handler(
       )
     else:
       await query.answer(
-          "تېخى قانال ۋە گۇرۇپپىنىڭ ھەر ئىككىسىگە ئەزا بولمىدىڭىز.",
+          "تېخى قانالغا ئەزا بولمىدىڭىز.",
           show_alert=True,
       )
     return
@@ -403,8 +407,7 @@ async def button_handler(
 
   if not await is_user_member(context, user_id):
     await query.message.reply_text(
-        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىز ۋە"
-        " گۇرۇپپىمىزغا ئەزا بولۇڭ:",
+        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىزغا ئەزا بولۇڭ:",
         reply_markup=build_join_keyboard(),
     )
     return
@@ -420,6 +423,7 @@ async def button_handler(
     active_ai_sessions.discard(key)
     clear_history(key)
     await clear_old_buttons(query)
+    # Önceki mesajın metnine dokunmadan altta yeni mesaj olarak gönderir
     await query.message.reply_text(
         "سۆھبەت ئاخىرلاشتى.",
         reply_markup=get_menu_keyboard(),
@@ -447,8 +451,7 @@ async def cevap(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
   if not await is_user_member(context, user.id):
     await update.message.reply_text(
-        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىز ۋە"
-        " گۇرۇپپىمىزغا ئەزا بولۇڭ:",
+        "مەن بىلەن سۆھبەتلىشىش ئۈچۈن ئالدى بىلەن قانىلىمىزغا ئەزا بولۇڭ:",
         reply_markup=build_join_keyboard(),
     )
     return
