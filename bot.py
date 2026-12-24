@@ -274,7 +274,7 @@ async def generate_reply(key, text):
                 contents.append(types.Content(role="model" if role == "assistant" else "user", parts=[types.Part.from_text(text=t)]))
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=grounded_text)]))
             cfg = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=temp)
-            response = await asyncio.to_thread(client.models.generate_content, model="gemini-2.5-flash", contents=contents, config=cfg)
+            response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash-lite", contents=contents, config=cfg)
             if response.text:
                 out = response.text.strip()
                 if is_religious_query(text) and "مەنبە دەلىللەنمىدى" not in out:
