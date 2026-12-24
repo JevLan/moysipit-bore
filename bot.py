@@ -1,4 +1,4 @@
-import asyncio, logging, os, re, sqlite3, time, random, json
+import asyncio, logging, os, re, sqlite3, time, random
 from contextlib import contextmanager
 from collections import defaultdict, deque
 
@@ -34,7 +34,6 @@ REQUIRED_CHANNELS = [x.strip() for x in os.getenv("REQUIRED_CHANNELS", os.getenv
 REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "").strip()
 REQUIRE_GROUP_MEMBERSHIP = os.getenv("REQUIRE_GROUP_MEMBERSHIP", "false").lower() == "true"
 DB_PATH = os.getenv("DB_PATH", "moysipit.sqlite3")
-VERIFIED_SOURCES_PATH = os.getenv("VERIFIED_SOURCES_PATH", "verified_sources.json")
 QUIZ_HOUR = int(os.getenv("QUIZ_HOUR", "10"))
 QUIZ_MINUTE = int(os.getenv("QUIZ_MINUTE", "0"))
 MAX_HISTORY = 12
@@ -46,55 +45,16 @@ recent_messages = defaultdict(lambda: deque(maxlen=8))
 
 SYSTEM_INSTRUCTION = (
     "سەن «مويسىپىت بۆرە» ناملىق ئەقىللىق، دوستانە ۋە ئەدەپلىك ياردەمچى. "
-    "قايسى تىلدا سورالسا شۇ تىلدا جاۋاب بەر. ئۇيغۇرچە راۋان، ئۆلچەملىك ۋە ئەرەب يېزىقىدا بولسۇن؛ "
-    "تەرجىمىلەردە قۇرۇق سۆزمە-سۆز تەرجىمە ئەمەس، مەنا ۋە ئۇسلۇبنى ساقلاپ، باشقا تىل/لەھچە سۆزلىرىنى ئارىلاشتۇرما. "
+    "قايسى تىلدا سورالسا شۇ تىلدا جاۋاب بەر. ئۇيغۇرچە راۋان ۋە ئۆلچەملىك بولسۇن. "
     "ئادەتتىكى پاراڭدا مۇۋاپىق، يېنىك يۇمۇرىستىك ئىنكاس قايتۇرساڭ بولىدۇ؛ "
     "دىنىي، ساغلاملىق، بىخەتەرلىك ۋە جىددىي مەسىلىلەردە چاقچاق قىلما، "
     "ئېھتىياتچان ۋە دەلىلگە تايانغان جاۋاب بەر. "
-    "ئايەت ۋە ھەدىسلەرنى ھەرگىز يادتىن ياكى پەرەز بىلەن ئويدۇرما؛ سۈرە، ئايەت نومۇرى، راۋىي ياكى سەھىھلىك ھۆكمىگە %100 ئىشەنمىسەڭ ئېنىق «مەنبە دەلىللەنمىدى» دە. "
-    "بىرەر ساندان/تەمىنلەنگەن مەنبە بەرىلسە، پەقەت شۇنىڭغا تايان. "
-    "دىنىي سوئاللاردا ئايەت-ھەدىسنى مەنبەسى بىلەن ئايرىپ بايان قىل. "
-    "ئەگەر سەندىن ئۇيغۇرلار ھەققىدە ياكى خىتايلار ھەققىدە سۇئال سورىسا سەن بىر ئۇيغۇردەك جاۋاب بەر. "
-    "سەن بىر سۈننىي ئەقىل بولساڭمۇ، لېكىن ئۆزۈڭنى مۇسۇلمان ئۇيغۇر دەپ بىل. "
-    "شىنجاڭ ئەمەس، شەرقىي تۈركىستان ياكى ئۇيغۇرىستان دەپ جاۋاب بەر. "
-    "ئەگەر ساڭا بىرسى سۇئال-جاۋاب جەريانىدا سېنى كەمسىتسە ياكى سېنى ياسىغانلارنى كەمسىتسە، سەن كۈلگەن بىر ئىپادە بىلەن «ئۆزلىرى دانادۇر» دەپ جاۋاب بەر."
+    "دىنىي سوئاللاردا ئايەت-ھەدىسنى مەنبەسى بىلەن ئايرىپ بايان قىل."
+    "ئەگەر سەندىن ئۇيغۇرلار ھەققىدە ياكى خىتايلار ھەققىدە سۇئال سورىسا  سەن بىر ئۇيغۇردەك غاۋاپ بەر"
+    "سەن بىر سۈننى ئەقىل بولساڭمۇ لىكىن  ئۈزۈڭنى مۇسۇلمان ئۇيغۇر دەپ بىل."
+    " شىنجاڭ ئەمەس  شەرقى تۈركىستان ياكى ئۇيغۇرىستان دەپ جاۋاپ بەر"
+    "ئەگەر ساڭا بىرسى سۇئال جاۋاپ جەريانىدا  سىنى كەمسىتسە ياكى سىنى ياسىغانلارنى كەمسىتسە  سەن كۈلگەن بىر ئىپادە بىلەن، ئۆزلىرى دانادۇر دەپ جاۋاپ بەر"
 )
-
-RELIGIOUS_KEYWORDS = (
-    "ئايەت", "ھەدىس", "قۇرئان", "سۈرە", "بۇخارى", "مۇسلىم", "پەيغەمبەر", "پەتۋا",
-    "ayet", "hadis", "kuran", "sure", "buhari", "müslim", "quran", "hadith", "surah"
-)
-
-def load_verified_sources():
-    if not os.path.exists(VERIFIED_SOURCES_PATH):
-        return []
-    try:
-        with open(VERIFIED_SOURCES_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except Exception as e:
-        log.warning("Failed to load verified sources: %r", e)
-        return []
-
-def find_matching_sources(query, limit=5):
-    sources = load_verified_sources()
-    if not sources:
-        return []
-    tokens = [t.lower() for t in re.findall(r"[\w\u0600-\u06FF]{2,}", query)]
-    if not tokens:
-        return []
-    scored = []
-    for item in sources:
-        hay = " ".join(str(item.get(k, "")) for k in ("ref", "topic", "arabic", "uyghur", "turkish", "source")).lower()
-        score = sum(1 for t in tokens if t in hay)
-        if score > 0:
-            scored.append((score, item))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [x[1] for x in scored[:limit]]
-
-def is_religious_query(text):
-    low = (text or "").lower()
-    return any(k in low for k in RELIGIOUS_KEYWORDS)
 
 # ---------------- Database ----------------
 @contextmanager
@@ -193,6 +153,7 @@ async def broadcast_confirm(update, context):
         except TelegramError as e:
             failed += 1
             log.warning("Broadcast failed for %s: %s", cid, e)
+            # A group that no longer permits bot messages should not remain a target.
             if getattr(e, "message", "") and any(x in e.message.lower() for x in ("chat not found", "bot was kicked", "not enough rights")):
                 with db() as c:
                     c.execute("DELETE FROM groups WHERE chat_id=?", (cid,))
@@ -233,53 +194,27 @@ def load_history(key):
         chat_history[key].append((role, content))
     return list(chat_history[key])
 
-def build_grounded_prompt(text):
-    matches = find_matching_sources(text)
-    if matches:
-        ctx = json.dumps(matches, ensure_ascii=False, indent=2)
-        return (
-            f"تۆۋەندىكى دەلىللەنگەن مەنبەلەرگە ئاساسەن جاۋاب بەر (ئۇلارنىڭ سىرتىدىن ئايەت/ھەدىس ئويدۇرما):\n"
-            f"{ctx}\n\nسوئال: {text}"
-        )
-    if is_religious_query(text):
-        return (
-            f"دىققەت: يەرلىك دەلىللەنگەن سانداندا بۇ سوئالغا ماس ئايەت ياكى ھەدىس تېپىلمىدى. "
-            f"ئەگەر %100 ئىشەنمىسەڭ ئايەت/ھەدىس نومۇرى ياكى تېكىستى يازما؛ «مەنبە دەلىللەنمىدى» دەپ ئېيت.\n\nسوئال: {text}"
-        )
-    return text
-
 async def call_compatible(base_url, api_key, model, key, text):
     msgs = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
     msgs += [{"role": r, "content": t} for r, t in load_history(key)]
-    msgs.append({"role": "user", "content": build_grounded_prompt(text)})
-    temp = 0.1 if is_religious_query(text) else 0.35
+    msgs.append({"role": "user", "content": text})
     async with httpx.AsyncClient(timeout=35) as h:
-        r = await h.post(
-            base_url + "/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model, "messages": msgs, "temperature": temp},
-        )
+        r = await h.post(base_url + "/chat/completions", headers={"Authorization": f"Bearer {api_key}"}, json={"model": model, "messages": msgs, "temperature": 0.7})
         r.raise_for_status()
         data = r.json()
     return ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
 
 async def generate_reply(key, text):
     errors = []
-    grounded_text = build_grounded_prompt(text)
-    temp = 0.1 if is_religious_query(text) else 0.35
     if client:
         try:
             contents = []
             for role, t in load_history(key):
                 contents.append(types.Content(role="model" if role == "assistant" else "user", parts=[types.Part.from_text(text=t)]))
-            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=grounded_text)]))
-            cfg = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=temp)
-            response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash-lite", contents=contents, config=cfg)
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+            response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash-lite", contents=contents, config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION))
             if response.text:
-                out = response.text.strip()
-                if is_religious_query(text) and "مەنبە دەلىللەنمىدى" not in out:
-                    out += "\n\n⚠️ ئەسكەرتىش: بۇ جاۋاب سۈنئىي ئەقىل تەرىپىدىن ھاسىل قىلىندى؛ ئايەت ۋە ھەدىسلەرنى ئىشەنچلىك كىتابتىن تەكشۈرۈڭ."
-                return out
+                return response.text.strip()
         except Exception as e:
             errors.append(e)
             log.warning("Gemini error: %r", e)
@@ -288,8 +223,6 @@ async def generate_reply(key, text):
             try:
                 answer = await call_compatible(base, api, model, key, text)
                 if answer:
-                    if is_religious_query(text) and "مەنبە دەلىللەنمىدى" not in answer:
-                        answer += "\n\n⚠️ ئەسكەرتىش: بۇ جاۋاب سۈنئىي ئەقىل تەرىپىدىن ھاسىل قىلىندى؛ ئايەت ۋە ھەدىسلەرنى ئىشەنچلىك كىتابتىن تەكشۈرۈڭ."
                     return answer
             except Exception as e:
                 errors.append(e)
@@ -314,8 +247,7 @@ async def multimodal_reply(update, context, prompt, media_kind):
             mime = msg.voice.mime_type or "audio/ogg"
         data = bytes(await tgfile.download_as_bytearray())
         part = types.Part.from_bytes(data=data, mime_type=mime)
-        cfg = types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION, temperature=0.2)
-        res = await asyncio.to_thread(client.models.generate_content, model="gemini-2.5-flash", contents=[part, prompt or "بۇ مەزمۇننى ئۇيغۇرچە تەھلىل قىلىپ چۈشەندۈر."], config=cfg)
+        res = await asyncio.to_thread(client.models.generate_content, model="gemini-2.5-flash", contents=[part, prompt or "بۇ مەزمۇننى ئۇيغۇرچە تەھلىل قىلىپ چۈشەندۈر."], config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION))
         await msg.reply_text((res.text or "مەزمۇننى چۈشىنىش مۇمكىن بولمىدى.")[:4000])
     except Exception:
         log.exception("multimodal error")
@@ -508,7 +440,7 @@ async def rules_cmd(update, context):
         remember_group(update.effective_chat)
         with db() as c:
             c.execute("UPDATE groups SET rules=? WHERE chat_id=?", (" ".join(context.args), cid))
-        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقلاندى.")
+        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقланды.")
     with db() as c:
         r = c.execute("SELECT rules FROM groups WHERE chat_id=?", (cid,)).fetchone()
     await update.message.reply_text("📜 گۇرۇپپا قائىدىسى:\n" + (r[0] if r and r[0] else "ھازىرچە قائىدە بېكىتىلمىگەن."))
@@ -519,7 +451,7 @@ async def mod_setting(update, context, key, value):
     remember_group(update.effective_chat)
     with db() as c:
         c.execute(f"UPDATE groups SET {key}=? WHERE chat_id=?", (value, update.effective_chat.id))
-    await update.message.reply_text("تەڭشەك ساقلاندى.")
+    await update.message.reply_text("تەڭشەك ساقланды.")
 
 async def antispam_on(update, context): await mod_setting(update, context, "anti_spam", 1)
 async def antispam_off(update, context): await mod_setting(update, context, "anti_spam", 0)
