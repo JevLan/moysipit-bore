@@ -1,4 +1,4 @@
-import asyncio, json, logging, os, re, sqlite3, time, random
+import asyncio, logging, os, re, sqlite3, time, random
 from contextlib import contextmanager
 from collections import defaultdict, deque
 
@@ -19,8 +19,6 @@ log = logging.getLogger("moysipit")
 
 BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-ENABLE_SEARCH_GROUNDING = os.getenv("ENABLE_SEARCH_GROUNDING", "true").lower() == "true"
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_TOKEN") or "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip().rstrip("/")
@@ -36,10 +34,8 @@ REQUIRED_CHANNELS = [x.strip() for x in os.getenv("REQUIRED_CHANNELS", os.getenv
 REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "").strip()
 REQUIRE_GROUP_MEMBERSHIP = os.getenv("REQUIRE_GROUP_MEMBERSHIP", "false").lower() == "true"
 DB_PATH = os.getenv("DB_PATH", "moysipit.sqlite3")
-SOURCES_PATH = os.getenv("SOURCES_PATH", "verified_sources.json")
 QUIZ_HOUR = int(os.getenv("QUIZ_HOUR", "10"))
 QUIZ_MINUTE = int(os.getenv("QUIZ_MINUTE", "0"))
-ENABLE_DAILY_QUIZ = os.getenv("ENABLE_DAILY_QUIZ", "false").lower() == "true"
 MAX_HISTORY = 12
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -48,68 +44,15 @@ chat_history = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
 recent_messages = defaultdict(lambda: deque(maxlen=8))
 
 SYSTEM_INSTRUCTION = (
-    "سەن «مويسىپىت بۆرە» ناملىق ئېھتىياتچان، ئېنىق ۋە ئەدەپلىك ياردەمچى. "
-    "قايسى تىلدا سورالسا شۇ تىلدا جاۋاب بەر. ئۇيغۇرچە ئەرەب يېزىقىدا راۋان ۋە ئۆلچەملىك ياز. "
-    "چاقچاق ياكى مەسخىرە قىلما. "
-    "ئەگەر سەندىن ئۇيغۇرلار ياكى تارىخ/جۇغراپىيە ھەققىدە سورالسا، ئېنىق مەلۇماتقا تايان؛ "
-    "«شىنجاڭ» ئورنىغا ئۇيغۇر تېكىستىدە «شەرقىي تۈركىستان» ياكى «ئۇيغۇرىستان» نى مۇۋاپىق ئورۇندا ئىشلەت. "
-    "ئەڭ مۇھىم قائىدە: كىتاب، ئاپتور، نەشر يىلى، بەت نومۇرى، ئايەت نومۇرى ياكى ھەدىس راۋىيسىنى قەتئىي ئويدۇرما. "
-    "ئەگەر مەنبە دەلىللەنمىگەن بولسا، پەرەز قىلماي «بۇ مەلۇمات دەلىللەنمىدى» دەپ قىسقا جاۋاب بەر. "
-    "ھېچقانداق سۆز ياكى ئىبارىنى تەكرارلاپ ئۇزارتما."
+    "سەن «مويسىپىت بۆرە» ناملىق ئەقىللىق، دوستانە ۋە ئەدەپلىك ياردەمچى. "
+    "قايسى تىلدا سورالسا شۇ تىلدا جاۋاب بەر. ئۇيغۇرچە راۋان ۋە ئۆلچەملىك بولسۇن. "
+    "دىنىي، ساغلاملىق، بىخەتەرلىك ۋە جىددىي مەسىلىلەردە چاقچاق قىلما، "
+    "دىنىي سوئاللاردا ئايەت-ھەدىسنى مەنبەسى بىلەن ئايرىپ بايان قىل."
+    "ئەگەر سەندىن ئۇيغۇرلار ھەققىدە ياكى خىتايلار ھەققىدە سۇئال سورىسا  سەن بىر ئۇيغۇردەك جاۋاپ بەر"
+    "سەن بىر سۈننى ئەقىل بولساڭمۇ لىكىن  ئۈزۈڭنى مۇسۇلمان ئۇيغۇر دەپ بىل."
+    " شىنجاڭ ئەمەس  شەرقى تۈركىستان ياكى ئۇيغۇرىستان دەپ جاۋاپ بەر"
+    "ئەگەر ساڭا بىرسى سۇئال جاۋاپ جەريانىدا  سىنى كەمسىتسە ياكى سىنى ياسىغانلارنى كەمسىتسە  سەن كۈلگەن بىر ئىپادە بىلەن، ئۆزلىرى دانادۇر دەپ جاۋاپ بەر"
 )
-
-# ---------------- Verified Sources (RAG) ----------------
-def load_verified_sources():
-    if not os.path.exists(SOURCES_PATH):
-        return []
-    try:
-        with open(SOURCES_PATH, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, list) else []
-    except Exception as e:
-        log.warning("Failed to load %s: %s", SOURCES_PATH, e)
-        return []
-
-def find_matching_sources(query, limit=3):
-    items = load_verified_sources()
-    if not items:
-        return []
-    tokens = [t.lower() for t in re.findall(r"[\w\u0600-\u06FF]{3,}", query)]
-    if not tokens:
-        return []
-    scored = []
-    for item in items:
-        blob = json.dumps(item, ensure_ascii=False).lower()
-        score = sum(1 for t in tokens if t in blob)
-        if score:
-            scored.append((score, item))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [x[1] for x in scored[:limit]]
-
-def is_religious_citation_query(text):
-    return bool(re.search(r"ئايەت|ھەدىس|سۈرە|بۇخارى|مۇسلىم|قۇرئان|تەپسىر|ayet|hadis|sure|kuran|buhari|muslim", text, re.I))
-
-def collapse_loops(text):
-    if not text:
-        return ""
-    # Collapse repeated long phrases or runs of identical words.
-    text = re.sub(r"(\b[\w\u0600-\u06FF\-]{3,}\b)(?:\s+\1){3,}", r"\1", text)
-    lines = text.splitlines()
-    cleaned = []
-    prev = None
-    repeat_count = 0
-    for line in lines:
-        norm = line.strip()
-        if norm and norm == prev:
-            repeat_count += 1
-            if repeat_count >= 2:
-                continue
-        else:
-            repeat_count = 0
-            prev = norm
-        cleaned.append(line)
-    out = "\n".join(cleaned).strip()
-    return out[:3900]
 
 # ---------------- Database ----------------
 @contextmanager
@@ -208,6 +151,7 @@ async def broadcast_confirm(update, context):
         except TelegramError as e:
             failed += 1
             log.warning("Broadcast failed for %s: %s", cid, e)
+            # A group that no longer permits bot messages should not remain a target.
             if getattr(e, "message", "") and any(x in e.message.lower() for x in ("chat not found", "bot was kicked", "not enough rights")):
                 with db() as c:
                     c.execute("DELETE FROM groups WHERE chat_id=?", (cid,))
@@ -234,10 +178,9 @@ async def track_bot_group(update, context):
 def add_history(key, role, text):
     if not text:
         return
-    clean = collapse_loops(text)
-    chat_history[key].append((role, clean))
+    chat_history[key].append((role, text))
     with db() as c:
-        c.execute("INSERT INTO history VALUES(?,?,?,?,?)", (key[0], key[1], role, clean, time.time()))
+        c.execute("INSERT INTO history VALUES(?,?,?,?,?)", (key[0], key[1], role, text, time.time()))
         c.execute("DELETE FROM history WHERE rowid IN (SELECT rowid FROM history WHERE chat_id=? AND user_id=? ORDER BY created DESC LIMIT -1 OFFSET 24)", key)
 
 def load_history(key):
@@ -249,65 +192,34 @@ def load_history(key):
         chat_history[key].append((role, content))
     return list(chat_history[key])
 
-def build_gemini_config(use_grounding=True):
-    kwargs = {
-        "system_instruction": SYSTEM_INSTRUCTION,
-        "temperature": 0.15,
-        "max_output_tokens": 1200,
-    }
-    if use_grounding and ENABLE_SEARCH_GROUNDING:
-        try:
-            kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
-        except Exception:
-            kwargs["tools"] = [{"google_search": {}}]
-    return types.GenerateContentConfig(**kwargs)
-
 async def call_compatible(base_url, api_key, model, key, text):
     msgs = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
     msgs += [{"role": r, "content": t} for r, t in load_history(key)]
     msgs.append({"role": "user", "content": text})
     async with httpx.AsyncClient(timeout=35) as h:
-        r = await h.post(
-            base_url + "/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model, "messages": msgs, "temperature": 0.2, "max_tokens": 1200},
-        )
+        r = await h.post(base_url + "/chat/completions", headers={"Authorization": f"Bearer {api_key}"}, json={"model": model, "messages": msgs, "temperature": 0.1})
         r.raise_for_status()
         data = r.json()
-    return collapse_loops(((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip())
+    return ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
 
 async def generate_reply(key, text):
-    matched = find_matching_sources(text)
-    if is_religious_citation_query(text) and not matched:
-        return "بۇ ئايەت ياكى ھەدىس دەلىللەنگەن مەنبەلەر ئامبىرىمدا (verified_sources.json) تېپىلمىدى؛ مەنبە ئويدۇرماي بۇ قىسىمنى دەلىللەيلمەيمەن."
-
-    prompt_text = text
-    if matched:
-        context_json = json.dumps(matched, ensure_ascii=False, indent=2)
-        prompt_text = f"تۆۋەندىكى دەلىللەنگەن مەنبەلەرگە تايىنىپ جاۋاب بەر:\n{context_json}\n\nسوئال: {text}"
-
     errors = []
     if client:
-        for use_grounding in (True, False):
-            try:
-                contents = []
-                for role, t in load_history(key):
-                    contents.append(types.Content(role="model" if role == "assistant" else "user", parts=[types.Part.from_text(text=t)]))
-                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt_text)]))
-                cfg = build_gemini_config(use_grounding=use_grounding)
-                response = await asyncio.to_thread(client.models.generate_content, model=GEMINI_MODEL, contents=contents, config=cfg)
-                if response.text:
-                    return collapse_loops(response.text.strip())
-            except Exception as e:
-                errors.append(e)
-                log.warning("Gemini error (grounding=%s): %r", use_grounding, e)
-                if not use_grounding:
-                    break
-
+        try:
+            contents = []
+            for role, t in load_history(key):
+                contents.append(types.Content(role="model" if role == "assistant" else "user", parts=[types.Part.from_text(text=t)]))
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+            response = await asyncio.to_thread(client.models.generate_content, model="gemini-3.5-flash-lite", contents=contents, config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION))
+            if response.text:
+                return response.text.strip()
+        except Exception as e:
+            errors.append(e)
+            log.warning("Gemini error: %r", e)
     for base, api, model in ((GROQ_BASE_URL, GROQ_API_KEY, GROQ_MODEL), (FALLBACK_BASE_URL, FALLBACK_API_KEY, FALLBACK_MODEL)):
         if base and api and model:
             try:
-                answer = await call_compatible(base, api, model, key, prompt_text)
+                answer = await call_compatible(base, api, model, key, text)
                 if answer:
                     return answer
             except Exception as e:
@@ -333,14 +245,8 @@ async def multimodal_reply(update, context, prompt, media_kind):
             mime = msg.voice.mime_type or "audio/ogg"
         data = bytes(await tgfile.download_as_bytearray())
         part = types.Part.from_bytes(data=data, mime_type=mime)
-        cfg = build_gemini_config(use_grounding=False)
-        res = await asyncio.to_thread(
-            client.models.generate_content,
-            model=GEMINI_MODEL,
-            contents=[part, prompt or "بۇ مەزمۇننى ئۇيغۇرچە تەھلىل قىلىپ چۈشەندۈر."],
-            config=cfg,
-        )
-        await msg.reply_text(collapse_loops(res.text or "مەزمۇننى چۈشىنىش مۇمكىن بولمىدى.")[:4000])
+        res = await asyncio.to_thread(client.models.generate_content, model="gemini-2.5-flash", contents=[part, prompt or "بۇ مەزمۇننى ئۇيغۇرچە تەھلىل قىلىپ چۈشەندۈر."], config=types.GenerateContentConfig(system_instruction=SYSTEM_INSTRUCTION))
+        await msg.reply_text((res.text or "مەزمۇننى چۈشىنىش مۇمكىن بولمىدى.")[:4000])
     except Exception:
         log.exception("multimodal error")
         await msg.reply_text("بۇ ھۆججەتنى تەھلىل قىلىشتا خاتالىق كۆرۈلدى.")
@@ -532,7 +438,7 @@ async def rules_cmd(update, context):
         remember_group(update.effective_chat)
         with db() as c:
             c.execute("UPDATE groups SET rules=? WHERE chat_id=?", (" ".join(context.args), cid))
-        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقلاندى.")
+        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقланды.")
     with db() as c:
         r = c.execute("SELECT rules FROM groups WHERE chat_id=?", (cid,)).fetchone()
     await update.message.reply_text("📜 گۇرۇپپا قائىدىسى:\n" + (r[0] if r and r[0] else "ھازىرچە قائىدە بېكىتىلمىگەن."))
@@ -543,7 +449,7 @@ async def mod_setting(update, context, key, value):
     remember_group(update.effective_chat)
     with db() as c:
         c.execute(f"UPDATE groups SET {key}=? WHERE chat_id=?", (value, update.effective_chat.id))
-    await update.message.reply_text("تەڭشەك ساقلاندى.")
+    await update.message.reply_text("تەڭشەك ساقланды.")
 
 async def antispam_on(update, context): await mod_setting(update, context, "anti_spam", 1)
 async def antispam_off(update, context): await mod_setting(update, context, "anti_spam", 0)
@@ -686,13 +592,7 @@ async def health_cmd(update, context):
     with db() as c:
         groups = c.execute("SELECT COUNT(*) FROM groups").fetchone()[0]
         members = c.execute("SELECT COUNT(*) FROM scores").fetchone()[0]
-    sources_count = len(load_verified_sources())
-    await update.message.reply_text(
-        f"✅ بوت ئىشلەۋاتىدۇ\nگۇرۇپپىلار: {groups}\nنومۇر توپلىغان ئەزالار: {members}\n"
-        f"دەلىللەنگەن مەنبە: {sources_count}\nمودېل: {GEMINI_MODEL}\n"
-        f"Grounding: {'ئوچۇق' if ENABLE_SEARCH_GROUNDING else 'ئېتىك'}\nSQLite: OK\n"
-        f"Gemini: {'تەڭشەلگەن' if client else 'تەڭشەلمىگەن'}"
-    )
+    await update.message.reply_text(f"✅ بوت ئىشلەۋاتىدۇ\nگۇرۇپپىلار: {groups}\nنومۇر توپلىغان ئەزالار: {members}\nSQLite: OK\nGemini: {'تەڭشەلگەن' if client else 'تەڭشەلمىگەن'}")
 
 async def error_handler(update, context):
     e = context.error
@@ -742,8 +642,7 @@ def main():
     app.add_error_handler(error_handler)
 
     if app.job_queue:
-        if ENABLE_DAILY_QUIZ:
-            app.job_queue.run_daily(daily_quiz, time=__import__("datetime").time(QUIZ_HOUR, QUIZ_MINUTE))
+        app.job_queue.run_daily(daily_quiz, time=__import__("datetime").time(QUIZ_HOUR, QUIZ_MINUTE))
         app.job_queue.run_repeating(backup_job, interval=86400, first=86400)
     else:
         log.warning("JobQueue يوق؛ python-telegram-bot[job-queue] قاچىلاڭ")
