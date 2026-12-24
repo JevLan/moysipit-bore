@@ -24,7 +24,8 @@ FALLBACK_BASE_URL = os.getenv("FALLBACK_BASE_URL", "").strip().rstrip("/")
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
 PORT = int(os.getenv("PORT", "10000")); WEBHOOK_PATH = os.getenv("WEBHOOK_PATH", "telegram-webhook").strip("/")
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip(); ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.isdigit() else None
-REQUIRED_CHANNEL = os.getenv("REQUIRED_CHANNEL", "").strip(); REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "").strip()
+REQUIRED_CHANNELS = [x.strip() for x in os.getenv("REQUIRED_CHANNELS", os.getenv("REQUIRED_CHANNEL", "")).split(",") if x.strip()]
+REQUIRED_GROUP = os.getenv("REQUIRED_GROUP", "").strip()
 REQUIRE_GROUP_MEMBERSHIP = os.getenv("REQUIRE_GROUP_MEMBERSHIP", "false").lower() == "true"
 DB_PATH = os.getenv("DB_PATH", "moysipit.sqlite3")
 QUIZ_HOUR = int(os.getenv("QUIZ_HOUR", "10")); QUIZ_MINUTE = int(os.getenv("QUIZ_MINUTE", "0"))
@@ -141,7 +142,9 @@ def menu():
     return InlineKeyboardMarkup([[InlineKeyboardButton("گۇرۇپپىدا سۆھبەت",callback_data="ai_start"),InlineKeyboardButton("شەخسىي سۆھبەت",callback_data="ai_private")],[InlineKeyboardButton("سۆھبەتنى ئاخىرلاشتۇرۇش",callback_data="ai_stop")]])
 def joined_status(s): return s in (ChatMemberStatus.MEMBER,ChatMemberStatus.ADMINISTRATOR,ChatMemberStatus.OWNER)
 async def is_member(context,user_id):
-    for ref in [REQUIRED_CHANNEL]+([REQUIRED_GROUP] if REQUIRE_GROUP_MEMBERSHIP else []):
+    # All configured channels are mandatory. REQUIRED_CHANNEL remains supported for older deployments.
+    refs = REQUIRED_CHANNELS + ([REQUIRED_GROUP] if REQUIRE_GROUP_MEMBERSHIP and REQUIRED_GROUP else [])
+    for ref in refs:
         if not ref: continue
         try:
             m=await context.bot.get_chat_member(ref,user_id)
@@ -151,7 +154,7 @@ async def is_member(context,user_id):
 async def start_cmd(update,context):
     if not update.message:return
     if not await is_member(context,update.effective_user.id):
-        return await update.message.reply_text("بوتنى ئىشلىتىش ئۈچۈن ئالدى بىلەن بەلگىلەنگەن قانالغا ئەزا بولۇڭ.")
+        return await update.message.reply_text("بوتنى ئىشلىتىش ئۈچۈن ئالدى بىلەن بەلگىلەنگەن بارلىق قاناللارغا ئەزا بولۇڭ.")
     if update.effective_chat.type==ChatType.PRIVATE: active_ai_sessions.add((update.effective_chat.id,update.effective_user.id))
     await update.message.reply_text("ئەسسالامۇ ئەلەيكۇم! مەن مويسىپىت بۆرە. قانداق ياردەم قىلاي؟",reply_markup=menu())
 async def buttons(update,context):
@@ -254,7 +257,7 @@ async def rules_cmd(update,context):
         if not await require_admin(update,context):return
         rules=" ".join(context.args)
         with db() as c:c.execute("UPDATE groups SET rules=? WHERE chat_id=?",(rules,cid))
-        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقلاندى")
+        return await update.message.reply_text("گۇرۇپپا قائىدىسى ساقланды.")
     with db() as c:r=c.execute("SELECT rules FROM groups WHERE chat_id=?",(cid,)).fetchone()
     await update.message.reply_text("📜 گۇرۇپپا قائىدىسى:\n"+(r[0] if r and r[0] else "ھازىرچە قائىدە بېكىتىلمىگەن."))
 async def mod_setting(update,context,key,value):
@@ -297,6 +300,23 @@ async def quiz_now(update,context):
     await send_quiz(update.effective_chat.id,context)
 
 # ---------- AI text/media ----------
+async def notify_admin_private_qa(context, user, question, answer):
+    """Forward private-chat Q&A to the configured admin; never called for groups."""
+    if not ADMIN_ID:
+        return
+    username = f"@{user.username}" if user.username else "(username يوق)"
+    details = (
+        "📩 بوتقا شەخسىي ئۇچۇردا يېڭى سوئال كەلدى\n"
+        f"👤 ئىسمى: {user.full_name}\n"
+        f"🔗 ئىشلەتكۈچى: {username}\n"
+        f"🆔 Telegram ID: {user.id}\n\n"
+        f"❓ سوئال:\n{question}\n\n"
+        f"🤖 AI جاۋابى:\n{answer}"
+    )
+    # Telegram message limit is 4096 characters; split safely if needed.
+    for start in range(0, len(details), 4000):
+        await context.bot.send_message(chat_id=ADMIN_ID, text=details[start:start + 4000])
+
 async def ai_message(update,context):
     msg=update.effective_message; chat=update.effective_chat; user=update.effective_user
     if not msg or not user:return
@@ -308,13 +328,19 @@ async def ai_message(update,context):
         key=(chat.id,user.id)
         if key not in active_ai_sessions and not mentioned and not replied:return
     else: key=(chat.id,user.id)
-    if not await is_member(context,user.id):return await msg.reply_text("بوتنى ئىشلىتىش ئۈچۈن ئالدى بىلەن بەلگىلەنگەن قانالغا ئەزا بولۇڭ.")
+    if not await is_member(context,user.id):return await msg.reply_text("بوتنى ئىشلىتىش ئۈچۈن ئالدى بىلەن بەلگىلەنگەن بارلىق قاناللارغا ئەزا بولۇڭ.")
     text=(msg.text or "").strip()
     if not text:return
     try:
         answer=await generate_reply(key,text)
         add_history(key,"user",text); add_history(key,"assistant",answer)
         await msg.reply_text(answer[:4000],reply_markup=menu())
+        # Only private conversations are reported to the admin. Group Q&A is excluded.
+        if chat.type == ChatType.PRIVATE:
+            try:
+                await notify_admin_private_qa(context, user, text, answer)
+            except Exception:
+                log.exception("Private Q&A admin notification failed")
     except Exception:log.exception("AI text error"); await msg.reply_text("ھازىر جاۋاب ھاسىل قىلىشتا خاتالىق كۆرۈلدى. سەل تۇرۇپ قايتا سىناڭ.")
 async def media_handler(update,context):
     msg=update.effective_message
